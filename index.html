@@ -20,6 +20,10 @@
   .pad button:disabled { background: var(--off); color: #0003; }
   .pad button.held { background: var(--p); color: #fff; }
   input[type=range] { width: min(320px, 90vw); }
+  .pad.cal { grid-template-columns: repeat(4, 64px); }
+  .pad.cal button { width: 64px; height: 64px; font-size: 22px; }
+  details { text-align: center; font-size: 14px; }
+  details p { font-size: 12px; color: #555; max-width: 360px; }
   kbd { border: 1px solid #ccc; border-radius: 4px; padding: 0 4px; font-size: 12px; }
 </style>
 </head>
@@ -48,6 +52,16 @@
 
 <label for="speed">속도 <b id="speedVal">5</b></label>
 <input id="speed" type="range" min="0" max="9" step="1" value="5" disabled>
+<details>
+  <summary>모터 보정 (한 개씩 시험)</summary>
+  <p>바퀴를 띄우고 하나씩 누르세요. 각 버튼이 <b>어느 바퀴</b>(앞왼·앞오·뒤왼·뒤오)를 <b>어느 방향</b>(전진/후진)으로 돌리는지 기록 → 펌웨어 CH 순서·DIR 수정.</p>
+  <div class="pad cal">
+    <button data-cmd="a" aria-label="모터 1 시험">1</button>
+    <button data-cmd="b" aria-label="모터 2 시험">2</button>
+    <button data-cmd="c" aria-label="모터 3 시험">3</button>
+    <button data-cmd="d" aria-label="모터 4 시험">4</button>
+  </div>
+</details>
 <div id="note2" style="font-size:12px;color:#777">키보드: <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> 이동 · <kbd>Q</kbd><kbd>E</kbd> 회전 · <kbd>Space</kbd> 정지 · <kbd>0</kbd>–<kbd>9</kbd> 속도</div>
 
 <script>
@@ -61,7 +75,7 @@ const BLE_UARTS = [
 ];
 
 const $ = (id) => document.getElementById(id);
-const padButtons = [...document.querySelectorAll('#pad button')];
+const padButtons = [...document.querySelectorAll('button[data-cmd]')];
 
 let link = null;              // { write(bytes), close() }
 let queue = Promise.resolve();  // 모든 쓰기를 순서대로: 'S'가 반복 명령을 앞지르지 않도록
@@ -153,7 +167,7 @@ function stopHold(sendStop = true) {
 }
 
 padButtons.forEach((b) => {
-  b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); startHold(b.dataset.cmd, b); });
+  b.addEventListener('pointerdown', (e) => { try { b.setPointerCapture(e.pointerId); } catch {} startHold(b.dataset.cmd, b); });
   ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((t) => b.addEventListener(t, () => stopHold()));
   b.addEventListener('contextmenu', (e) => e.preventDefault());  // 길게 누를 때 메뉴 방지
 });
