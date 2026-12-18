@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Mecanum RC (Web)</title>
+<style>
+  :root { --p: #6750a4; --pc: #eaddff; --off: #e7e0ec; --err: #b3261e; font-family: system-ui, sans-serif; }
+  body { margin: 0; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 16px; user-select: none; -webkit-user-select: none; }
+  h1 { font-size: 22px; font-weight: 500; margin: 4px 0; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  .bar button { padding: 10px 16px; border-radius: 20px; border: 1px solid var(--p); background: #fff; color: var(--p); font-size: 15px; }
+  .bar button.primary { background: var(--p); color: #fff; }
+  .bar button:disabled { opacity: .4; }
+  #status { color: var(--err); font-weight: 500; }
+  #status.on { color: var(--p); }
+  #note { font-size: 13px; color: #555; text-align: center; max-width: 420px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 88px); gap: 8px; touch-action: none; }
+  .pad button { width: 88px; height: 88px; border: 0; border-radius: 16px; background: var(--pc); color: #21005d; font-size: 34px; touch-action: none; }
+  .pad button:disabled { background: var(--off); color: #0003; }
+  .pad button.held { background: var(--p); color: #fff; }
+  input[type=range] { width: min(320px, 90vw); }
+  kbd { border: 1px solid #ccc; border-radius: 4px; padding: 0 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Mecanum RC (Web)</h1>
+
+<div class="bar">
+  <button id="btSerial" class="primary">HC-06 연결 (Web Serial)</button>
+  <button id="btBle">BLE 연결 (Web Bluetooth)</button>
+  <button id="btOff" disabled>해제</button>
+</div>
+<div id="status">○ 끊김</div>
+<div id="note"></div>
+
+<div class="pad" id="pad">
+  <button data-cmd="Q" aria-label="제자리 좌회전">↺</button>
+  <button data-cmd="F" aria-label="전진">▲</button>
+  <button data-cmd="E" aria-label="제자리 우회전">↻</button>
+  <button data-cmd="L" aria-label="좌 평행이동">◀</button>
+  <button data-cmd="S" aria-label="정지">■</button>
+  <button data-cmd="R" aria-label="우 평행이동">▶</button>
+  <span></span>
+  <button data-cmd="B" aria-label="후진">▼</button>
+  <span></span>
+</div>
+
+<label for="speed">속도 <b id="speedVal">5</b></label>
+<input id="speed" type="range" min="0" max="9" step="1" value="5" disabled>
+<div id="note2" style="font-size:12px;color:#777">키보드: <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> 이동 · <kbd>Q</kbd><kbd>E</kbd> 회전 · <kbd>Space</kbd> 정지 · <kbd>0</kbd>–<kbd>9</kbd> 속도</div>
+
+<script>
+// 규격: 02_spec/software/03_ICD (IF-02 링크, IF-03 1바이트 명령), SRS FR-01~09, SR-01/04
+const REPEAT_MS = 100;  // 누르고 있는 동안 반복 전송 주기 (ICD IF-03)
+const SPP_UUID = '00001101-0000-1000-8000-00805f9b34fb';
+// BLE UART 서비스: HM-10/HC-08/JDY 계열(FFE0/FFE1), Nordic UART(NUS)
+const BLE_UARTS = [
+  { service: 0xffe0, tx: 0xffe1 },
+  { service: '6e400001-b5a3-f393-e0a9-e50e24dcca9e', tx: '6e400002-b5a3-f393-e0a9-e50e24dcca9e' },
+];
+
+const $ = (id) => document.getElementById(id);
+const padButtons = [...document.querySelectorAll('#pad button')];
+
+let link = null;              // { write(bytes), close() }
+let queue = Promise.resolve();  // 모든 쓰기를 순서대로: 'S'가 반복 명령을 앞지르지 않도록
+let held = null;              // { cmd, timer, el }
+
+function send(ch) {
+  if (!link) return;
+  const l = link;
+  queue = queue.then(() => l.write(new Uint8Array([ch.charCodeAt(0)])))
+               .catch(() => { if (link === l) disconnect(false); });
+}
+
+function setConnected(label) {
+  const on = !!label;
+  $('status').textContent = on ? `● 연결됨 (${label})` : '○ 끊김';
+  $('status').classList.toggle('on', on);
+  $('btSerial').disabled = on || !('serial' in navigator);
+  $('btBle').disabled = on || !('bluetooth' in navigator);
+  $('btOff').disabled = !on;
+  padButtons.forEach((b) => (b.disabled = !on));
+  $('speed').disabled = !on;
+  if (on) send(String($('speed').value));  // 연결 직후 속도 단계를 차량과 맞춘다
+}
+
+async function disconnect(sendStop = true) {
+  stopHold(false);
+  const l = link;
+  if (!l) return;
+  if (sendStop) { send('S'); await queue; }
+  link = null;
+  setConnected(null);
+  try { await l.close(); } catch {}
+}
+
+// --- Web Serial: 컴퓨터와 페어링된 HC-06 (Classic SPP) ---
+$('btSerial').onclick = async () => {
+  try {
+    const port = await navigator.serial.requestPort({ allowedBluetoothServiceClassIds: [SPP_UUID] });
+    await port.open({ baudRate: 9600 });
+    const writer = port.writable.getWriter();
+    link = {
+      write: (b) => writer.write(b),
+      close: async () => { writer.releaseLock(); await port.close(); },
+    };
+    navigator.serial.addEventListener('disconnect', (e) => { if (e.target === port) disconnect(false); });
+    setConnected('Serial');
+  } catch (e) {
+    note(`연결 실패: ${e.message}`);
+  }
+};
+
+// --- Web Bluetooth: BLE UART 모듈 (HC-06은 BLE가 아니라서 목록에 나오지 않는다) ---
+$('btBle').onclick = async () => {
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: BLE_UARTS.map((u) => u.service),
+    });
+    const gatt = await device.gatt.connect();
+    let ch = null;
+    for (const u of BLE_UARTS) {
+      try { ch = await (await gatt.getPrimaryService(u.service)).getCharacteristic(u.tx); break; } catch {}
+    }
+    if (!ch) { gatt.disconnect(); throw new Error('UART 서비스(FFE0 또는 NUS)가 없는 기기입니다'); }
+    const write = ch.properties.writeWithoutResponse ? (b) => ch.writeValueWithoutResponse(b) : (b) => ch.writeValue(b);
+    link = { write, close: () => gatt.disconnect() };
+    device.addEventListener('gattserverdisconnected', () => disconnect(false));
+    setConnected(`BLE ${device.name || ''}`.trim());
+  } catch (e) {
+    note(`연결 실패: ${e.message}`);
+  }
+};
+
+$('btOff').onclick = () => disconnect();
+
+// --- 누르는 동안 반복, 떼면 'S' (FR-07) ---
+function startHold(cmd, el) {
+  if (!link || held) return;
+  send(cmd);
+  held = { cmd, el, timer: setInterval(() => send(cmd), REPEAT_MS) };
+  el?.classList.add('held');
+}
+function stopHold(sendStop = true) {
+  if (!held) return;
+  clearInterval(held.timer);
+  held.el?.classList.remove('held');
+  held = null;
+  if (sendStop) send('S');
+}
+
+padButtons.forEach((b) => {
+  b.addEventListener('pointerdown', (e) => { b.setPointerCapture(e.pointerId); startHold(b.dataset.cmd, b); });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach((t) => b.addEventListener(t, () => stopHold()));
+  b.addEventListener('contextmenu', (e) => e.preventDefault());  // 길게 누를 때 메뉴 방지
+});
+
+const KEYS = { ArrowUp: 'F', ArrowDown: 'B', ArrowLeft: 'L', ArrowRight: 'R', q: 'Q', e: 'E', ' ': 'S' };
+addEventListener('keydown', (e) => {
+  if (e.repeat || !link) return;
+  if (/^[0-9]$/.test(e.key)) { $('speed').value = e.key; $('speed').onchange(); return; }
+  const cmd = KEYS[e.key] || KEYS[e.key.toLowerCase()];
+  if (!cmd) return;
+  e.preventDefault();
+  startHold(cmd, padButtons.find((b) => b.dataset.cmd === cmd));
+});
+addEventListener('keyup', (e) => { if (held && (KEYS[e.key] || KEYS[e.key.toLowerCase()]) === held.cmd) stopHold(); });
+addEventListener('blur', () => stopHold());
+
+// SR-04: 탭이 숨겨지면 정지 후 연결 해제
+document.addEventListener('visibilitychange', () => { if (document.hidden) disconnect(); });
+
+// --- 속도 (FR-08) ---
+$('speed').oninput = () => ($('speedVal').textContent = $('speed').value);
+$('speed').onchange = () => { $('speed').oninput(); send(String($('speed').value)); };
+
+function note(msg) { $('note').textContent = msg; }
+
+// 브라우저 지원 안내
+const tips = [];
+if (!('serial' in navigator)) tips.push('Web Serial 미지원: 데스크톱 Chrome/Edge에서 여세요.');
+if (!('bluetooth' in navigator)) tips.push('Web Bluetooth 미지원 브라우저입니다.');
+if (!isSecureContext) tips.push('https 또는 localhost에서 열어야 합니다.');
+tips.push('HC-06은 먼저 컴퓨터 블루투스 설정에서 페어링(PIN 1234)한 뒤 "HC-06 연결"을 누르세요. 휴대폰과 연결돼 있으면 끊어야 합니다.');
+note(tips.join(' '));
+setConnected(null);
+</script>
+</body>
+</html>
